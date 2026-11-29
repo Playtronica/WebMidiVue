@@ -78,18 +78,19 @@ export class SysExCommand {
 
     }
 
-    sendToMidi(device, flag=this.flag_device) {
-        if (!this.sendable) return;
+    // Message with the current value, or null when the command isn't sent
+    toMidiMessage(flag=this.flag_device) {
+        if (!this.sendable || !this.check_params()) return null;
 
-        let sys_ex_message = [0xF0]
-
-        if (!this.check_params()) return;
-
-        sys_ex_message = sys_ex_message.concat(flag).concat(this.number_command)
-
+        const sys_ex_message = [0xF0, ...flag, this.number_command]
         this.fold_function(sys_ex_message, this.value)
-
         sys_ex_message.push(0xF7);
+        return sys_ex_message
+    }
+
+    sendToMidi(device, flag=this.flag_device) {
+        const sys_ex_message = this.toMidiMessage(flag)
+        if (!sys_ex_message) return;
 
         console.log(sys_ex_message);
 

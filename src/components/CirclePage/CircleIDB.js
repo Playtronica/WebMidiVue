@@ -13,8 +13,8 @@ export let CircleCommandsData = new Map(Object.entries({
     "bpm": new SysExCommand({
         name: "bpm",
         number_command: 0,
-        min_value: 1,
-        max_value: 999,
+        min_value: 20,
+        max_value: 480,
         custom_fold: (arr, val) => {
             while (val > 127) {
                 arr.push(val % 127);
@@ -34,7 +34,7 @@ export let CircleCommandsData = new Map(Object.entries({
         name: "transpose",
         number_command: 2,
         min_value: 0,
-        max_value: 8,
+        max_value: 12,
         custom_fold: (arr, val) => { arr.push(val); }
     }),
     "note_count": new SysExCommand({
@@ -275,6 +275,47 @@ export function makeSynthPresetCommand() {
     command.set_value(SYNTH_DEFAULT_PRESET)
     return command
 }
+
+// Settings by id of the new protocol (firmware src/settings/settings.c): page value <-> elements.
+// `fields` - page commands that make one setting, the value is then an array of their values.
+// Synth parameters (command 0A) have no id and are sent with the old command
+export const CircleSettings = {
+    "bpm": {id: 0, groups: 2},
+    "octave": {id: 1, groups: 1},
+    "transpose": {id: 2, groups: 1},
+    "note_count": {id: 3, groups: 1},
+    "play_mode": {id: 4, groups: 1},
+    "continuous_arpeggio": {id: 5, groups: 1},
+    "arp_direction": {id: 6, groups: 1},
+    "arp_loop": {id: 7, groups: 1},
+    "octave_boost_count": {
+        id: 8,
+        groups: 1,
+        toDevice: (value) => [value + 12],
+        fromDevice: ([value]) => value - 12,
+    },
+    "arp_rate": {id: 9, groups: 1},
+    "synth_volume": {id: 12, groups: 1},
+    // Not saved by the device, changes with its slider too
+    "synth_preset": {id: 13, groups: 1},
+    "hold_mode": {id: 14, groups: 1},
+    "pitch": {id: 15, groups: 2},
+    "cmd_remap": {
+        id: 16,
+        groups: 1,
+        fields: ["cmd_remap_extra", "cmd_remap_loop"],
+        toDevice: (values) => values,
+        fromDevice: (elements) => elements,
+    },
+    "pitch_bend_range": {id: 17, groups: 1},
+    "pitch_sticky": {id: 18, groups: 1},
+    "strum_custom_color": {id: 19, groups: 1},
+    // 0xRRGGBB with 8-bit channels, the old command took 7-bit ones
+    "strum_color": {id: 20, groups: 4},
+}
+
+// Read only: major, minor, patch
+export const CircleFirmwareVersion = {id: 126, groups: 1, fromDevice: (elements) => elements}
 
 const default_preset = {
     "bpm": 120,

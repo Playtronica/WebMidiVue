@@ -1,11 +1,15 @@
 <template>
   <LoaderComponent v-if="this.is_loading" :key="forceRerender"/>
   <h1 class="text-center">Circle of Fifths</h1>
-  <DeviceSelector regex-name="Circle" @device_changed="(x) => {this.device = x}" text_label="🔌 Select Device" class="m-2" check-versions-flag/>
+  <DeviceSelector regex-name="Circle" @device_changed="this.deviceChanged" text_label="🔌 Select Device" class="m-2" check-versions-flag/>
+  <p v-if="this.firmware_version" class="text-center text-muted m-2">Firmware {{ this.firmware_version }}</p>
   <PatchSelector :patches="this.patches" :key="this.forceRerender + this.patchRerender" :page_id="this.id" text_label="📂 Preset" class="m-2"/>
   <div class="row gx-1 mb-5">
     <div class="col">
       <button @mouseup="change_data_loader" :disabled="!this.device" class="btn btn-primary w-100 h-100">SEND</button>
+    </div>
+    <div class="col" v-if="this.settings_protocol_active">
+      <button @click="this.readFromDevice" :disabled="!this.device" class="btn btn-primary w-100 h-100">READ</button>
     </div>
     <div class="col">
       <button @click="this.createPreset" class="btn btn-primary w-100 h-100">SAVE</button>
@@ -338,6 +342,8 @@ import BootstrapCollapse from "@/components/BootstrapCollapse.vue";
 import {
   CircleCommandsData,
   CircleDb,
+  CircleFirmwareVersion,
+  CircleSettings,
   makeSynthPresetCommand,
   synthFactoryPresetNames,
   synthFactoryPresets,
@@ -346,6 +352,22 @@ import SliderCommand from "@/components/MidiComponents/SliderCommand.vue";
 import SelectCommand from "@/components/MidiComponents/SelectCommand.vue";
 import SwitchComponent from "@/components/MidiComponents/Switch.vue";
 import RgbColorCommand from "@/components/MidiComponents/RgbColorCommand.vue";
+import { KEY_FIRST, KEY_SECOND } from "@/assets/js/MidiChain";
+import { decodeSetting, encodeSetting, SETTING_STATUS, SettingsProtocol } from "@/assets/js/SettingsProtocol";
+
+// Circle is a single device, it has the key of the chain master
+const CIRCLE_FLAG = [KEY_FIRST, KEY_SECOND];
+// A device saving to flash can miss a request, it is repeated when there is no answer
+const REQUEST_ATTEMPTS = 3;
+const SYNTH_PRESET = "synth_preset";
+
+// Page command name -> name of the setting it is part of
+const SETTING_OF_FIELD = Object.fromEntries(Object.entries(CircleSettings)
+    .flatMap(([name, setting]) => (setting.fields ?? [name]).map((field) => [field, name])));
+
+function settingNameById(id) {
+  return Object.keys(CircleSettings).find((name) => CircleSettings[name].id === id);
+}
 
 export default {
   components: {
@@ -366,6 +388,15 @@ export default {
       required: true,
     },
   },
+  watch: {
+    // New protocol: the form starts with the values of the device
+    settings_protocol_active(active) {
+      this.firmware_version = null;
+      if (!active) return
+      this.readFirmwareVersion();
+      this.readFromDevice();
+    },
+  },
   methods: {
     async change_data_loader() {
       if (!this.device) return
@@ -384,12 +415,213 @@ export default {
     },
 
     async sendData() {
+      if (this.settings_protocol_active) {
+        await this.sendDataById();
+        return;
+      }
       if (this.device) {
         for (let comm in this.commands_data) {
           this.commands_data[comm].sendToMidi(this.device)
           sleep(100);
         }
       }
+    },
+
+    // The device runs only the first SysEx of a batch, so exchanges go one at a time
+    enqueueExchange(exchange) {
+      const result = this.exchangeQueue.then(exchange);
+      this.exchangeQueue = result.catch((err) => console.warn("Exchange with the device failed", err));
+      return result;
+    },
+
+    // New protocol: every answer is awaited instead of fixed pauses, then the device saves right away
+    async sendDataById() {
+      if (!this.device) return
+      const sends = this.prepareSends(Object.values(this.commands_data));
+      await this.enqueueExchange(async () => {
+        for (const send of sends) {
+          await this.runSend(send);
+        }
+        await this.settingsProtocol.save(CIRCLE_FLAG);
+      });
+    },
+
+    // Values are fixed here: they can change on the page while the sends wait for their turn.
+    // Commands of one setting (cmd_remap) are sent once with all of their values
+    prepareSends(objects) {
+      const sends = [];
+      const settings = new Set();
+      for (const object of objects) {
+        const name = SETTING_OF_FIELD[object.name];
+        if (name) {
+          if (settings.has(name)) continue
+          settings.add(name);
+          if (this.fieldsOf(name).every((field) => this.commandOf(field).check_params())) {
+            sends.push({name, value: this.pageValue(name)});
+          }
+        } else {
+          // Synth parameters have no id, the old command is unchanged in the new firmware
+          const message = object.toMidiMessage();
+          if (message) sends.push({name: object.name, message});
+        }
+      }
+      return sends;
+    },
+
+    runSend(send) {
+      return send.message ? this.sendLegacy(send) : this.sendSetting(send);
+    },
+
+    async sendSetting({name, value}) {
+      const setting = CircleSettings[name];
+      const encoded = encodeSetting(setting, value);
+      let answer = null;
+      for (let attempt = 0; attempt < REQUEST_ATTEMPTS && !answer; attempt++) {
+        answer = await this.settingsProtocol.set(CIRCLE_FLAG, setting.id, encoded);
+      }
+      if (!answer) {
+        console.warn(`Setting ${name}: no answer`);
+      } else if (answer.status !== 0) {
+        console.warn(`Setting ${name}: ${SETTING_STATUS[answer.status] ?? answer.status}`);
+      }
+    },
+
+    // An old command has no answer. The STATE request after it is answered only once the device
+    // has taken the command, so the next send can't get into the same batch and be lost
+    async sendLegacy({name, message}) {
+      this.device.send(message);
+      let answer = null;
+      for (let attempt = 0; attempt < REQUEST_ATTEMPTS && !answer; attempt++) {
+        answer = await this.settingsProtocol.state(CIRCLE_FLAG);
+      }
+      if (!answer) console.warn(`Command ${name}: no answer after it`);
+    },
+
+    fieldsOf(name) {
+      return CircleSettings[name].fields ?? [name];
+    },
+
+    // The factory preset selector isn't part of the saved page state
+    commandOf(field) {
+      return field === SYNTH_PRESET ? this.synthPresetCommand : this.commands_data[field];
+    },
+
+    pageValue(name) {
+      const fields = this.fieldsOf(name);
+      if (fields.length === 1) return this.commandOf(fields[0]).value;
+      return fields.map((field) => this.commandOf(field).value);
+    },
+
+    setPageValue(name, value) {
+      const fields = this.fieldsOf(name);
+      if (fields.length === 1) {
+        this.commandOf(fields[0]).set_value(value);
+        return
+      }
+      fields.forEach((field, i) => {
+        if (value[i] !== undefined) this.commandOf(field).set_value(value[i]);
+      });
+    },
+
+    async readFirmwareVersion() {
+      await this.enqueueExchange(async () => {
+        for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
+          const answer = await this.settingsProtocol.get(CIRCLE_FLAG, CircleFirmwareVersion.id);
+          if (!answer) continue
+          if (answer.status === 0) {
+            const version = decodeSetting(CircleFirmwareVersion, answer.value);
+            this.firmware_version = `v${version.join(".")}`;
+          }
+          return
+        }
+      });
+    },
+
+    // Loads settings of the device into the current preset
+    async readFromDevice() {
+      // Only the last requested read gets to the page
+      const token = ++this.readToken;
+      if (!this.device || !this.settings_protocol_active) return
+      await this.enqueueExchange(async () => {
+        if (token !== this.readToken) return
+        const values = await this.readSettings(() => token !== this.readToken);
+        if (token === this.readToken) await this.applyReadValues(values);
+      });
+    },
+
+    // Returns {name: value} of the settings the device answered with
+    async readSettings(cancelled) {
+      let answer = null;
+      for (let attempt = 0; attempt < REQUEST_ATTEMPTS && !answer && !cancelled(); attempt++) {
+        answer = await this.settingsProtocol.getAll(CIRCLE_FLAG);
+      }
+      if (!answer) {
+        // The page keeps its values, asking for each setting of a silent device would only hold the queue
+        if (!cancelled()) console.warn("Read settings: no answer");
+        return {};
+      }
+
+      const values = {};
+      for (const {status, id, value} of answer.values) {
+        if (status !== 0) continue
+        const name = settingNameById(id);
+        if (name) values[name] = decodeSetting(CircleSettings[name], value);
+      }
+
+      // Answers lost on the way are asked one by one
+      for (const name of Object.keys(CircleSettings)) {
+        if (name in values || cancelled()) continue
+        const value = await this.readSetting(name);
+        if (value === undefined) console.warn(`Read setting ${name}: no value`);
+        else values[name] = value;
+      }
+      return values;
+    },
+
+    async readSetting(name) {
+      const setting = CircleSettings[name];
+      for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
+        const answer = await this.settingsProtocol.get(CIRCLE_FLAG, setting.id);
+        if (answer) return answer.status === 0 ? decodeSetting(setting, answer.value) : undefined;
+      }
+      return undefined;
+    },
+
+    // Synth parameters can't be read, the page keeps its values of them
+    async applyReadValues(values) {
+      if (Object.keys(values).length === 0) return
+      for (const [name, value] of Object.entries(values)) {
+        this.setPageValue(name, value);
+      }
+
+      await this.patchChanged();
+      this.forceRerender++;
+      this.patchRerender++;
+    },
+
+    // CHANGED: a setting was changed on the device (button, slider, CC from a DAW)
+    async settingChanged(device, id, value) {
+      if (device !== 0) return
+      const name = settingNameById(id);
+      if (!name) return
+      const decoded = decodeSetting(CircleSettings[name], value);
+      this.setPageValue(name, decoded);
+
+      // The device has loaded the synth parameters of the preset chosen with its slider
+      if (name === SYNTH_PRESET) this.applyFactoryPreset(decoded);
+
+      await this.patchChanged();
+      this.forceRerender++;
+      this.patchRerender++;
+    },
+
+    applyFactoryPreset(index) {
+      const preset = synthFactoryPresets[index];
+      if (!preset) return false
+      for (const [name, value] of Object.entries(preset)) {
+        this.commands_data[name].set_value(value);
+      }
+      return true
     },
 
     saveData() {
@@ -447,10 +679,19 @@ export default {
     },
 
     async sys_ex_changed(object) {
+      const sends = this.prepareSends([object]);
       await this.patchChanged();
 
       if (this.device) {
-        await object.sendToMidi(this.device)
+        if (this.settings_protocol_active) {
+          await this.enqueueExchange(async () => {
+            for (const send of sends) {
+              await this.runSend(send);
+            }
+          });
+        } else {
+          await object.sendToMidi(this.device)
+        }
       }
 
       this.forceRerender++;
@@ -458,27 +699,35 @@ export default {
     },
 
     async loadFactoryPreset(presetCommand) {
-      const preset = synthFactoryPresets[presetCommand.value];
-      if (!preset) return;
-
+      const index = presetCommand.value;
       await this.patchChanged();
-
-      for (const [name, value] of Object.entries(preset)) {
-        this.commands_data[name].set_value(value);
-      }
+      if (!this.applyFactoryPreset(index)) return;
 
       if (this.device) {
-        presetCommand.sendToMidi(this.device);
+        if (this.settings_protocol_active) {
+          await this.enqueueExchange(() => this.sendSetting({name: SYNTH_PRESET, value: index}));
+        } else {
+          presetCommand.sendToMidi(this.device);
+        }
       }
 
       this.saveData();
       this.forceRerender++;
       this.patchRerender++;
     },
+
+    deviceChanged(device) {
+      this.device = device;
+      this.settingsProtocol.setOutput(device);
+    },
   },
   data() {
     return {
       device: null,
+      settings_protocol_active: false,
+      firmware_version: null,
+      exchangeQueue: Promise.resolve(),
+      readToken: 0,
       forceRerender: 0,
       patchRerender: 0,
       db: { type: CircleDb },
@@ -500,6 +749,13 @@ export default {
     }
   },
   async created() {
+    // Kept out of data(): MIDI port objects must not be wrapped in reactive proxies.
+    // Firmware with the new protocol answers its STATE request, the old commands are used otherwise
+    this.settingsProtocol = new SettingsProtocol(
+        (active) => this.settings_protocol_active = active,
+        (device, id, value) => this.settingChanged(device, id, value));
+    this.settingsProtocol.start();
+
     if (!localStorage.getItem(this.id)) {
       localStorage.setItem(this.id, "1")
     }
@@ -533,6 +789,9 @@ export default {
       await this.loadData();
       this.forceRerender++;
     })
+  },
+  beforeUnmount() {
+    this.settingsProtocol.stop();
   }
 }
 </script>
