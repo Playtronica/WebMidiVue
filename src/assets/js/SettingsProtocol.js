@@ -75,9 +75,11 @@ export class SettingsProtocol {
     deviceInputs = new Set()
     listenedInputs = new Set()
 
-    constructor(onActiveChanged, onChanged = null) {
+    // onProbed(active) is called after every probe, also when the result is the same as before
+    constructor(onActiveChanged, onChanged = null, onProbed = null) {
         this.onActiveChanged = onActiveChanged
         this.onChanged = onChanged
+        this.onProbed = onProbed
         this.messageHandler = (event) => this.handleMessage(event)
         this.stateHandler = () => {
             this.attachInputs()
@@ -153,6 +155,7 @@ export class SettingsProtocol {
         const active = !!state && state.version >= MIN_VERSION
         console.log(`Protocol: ${active ? "settings by id" : "legacy commands"}`)
         this.setActive(active)
+        if (this.onProbed) this.onProbed(active)
     }
 
     setActive(active) {
@@ -162,7 +165,8 @@ export class SettingsProtocol {
     }
 
     // Resolves with the parsed answer, or with null when there is no answer in time
-    request(flag, command, body = [], timeout = ANSWER_TIMEOUT_MS, collect = false) {
+    // id: a VALUE answer about another setting is not taken (other pages ask with their own <req> too)
+    request(flag, command, body = [], timeout = ANSWER_TIMEOUT_MS, collect = false, id = null) {
         if (!this.output) return Promise.resolve(null)
 
         const req = this.nextReq
@@ -170,7 +174,7 @@ export class SettingsProtocol {
         const key = `${flag[1]}:${req}`
 
         return new Promise((resolve) => {
-            const request = {resolve, timeout, values: collect ? [] : null}
+            const request = {resolve, timeout, id, values: collect ? [] : null}
             request.timer = setTimeout(() => this.finish(key, null), timeout)
             this.pending.set(key, request)
             this.output.send([0xF0, ...flag, command, req, ...body, 0xF7])
@@ -192,11 +196,11 @@ export class SettingsProtocol {
 
     // VALUE: {status, id, value: [groups...]}
     get(flag, id) {
-        return this.request(flag, REQ_GET, [id])
+        return this.request(flag, REQ_GET, [id], ANSWER_TIMEOUT_MS, false, id)
     }
 
     set(flag, id, value) {
-        return this.request(flag, REQ_SET, [id, ...value])
+        return this.request(flag, REQ_SET, [id, ...value], ANSWER_TIMEOUT_MS, false, id)
     }
 
     // STATE: {version, count, generation, dirty}
@@ -232,10 +236,11 @@ export class SettingsProtocol {
         const key = `${data[2]}:${data[4]}`
         const request = this.pending.get(key)
         if (!request) return
-        this.deviceInputs.add(event.target.id)
 
         if (command === ANS_VALUE && data.length >= 8) {
             const value = {status: data[5], id: data[6], value: Array.from(data.slice(7, -1))}
+            if (request.id !== null && value.id !== request.id) return
+            this.deviceInputs.add(event.target.id)
             if (request.values) {
                 request.values.push(value)
                 clearTimeout(request.timer)
@@ -244,6 +249,7 @@ export class SettingsProtocol {
                 this.finish(key, value)
             }
         } else if (command === ANS_STATE && data.length >= 14) {
+            this.deviceInputs.add(event.target.id)
             const state = {
                 version: data[5],
                 count: data[6],
@@ -252,6 +258,7 @@ export class SettingsProtocol {
             }
             this.finish(key, request.values ? {values: request.values, state} : state)
         } else if (command === ANS_ACTION && data.length >= 8) {
+            this.deviceInputs.add(event.target.id)
             this.finish(key, {status: data[5], action: data[6]})
         }
     }

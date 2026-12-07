@@ -17,7 +17,7 @@
       </select>
       <label>🔗 Target Device ({{ this.chain_length }} in chain)</label>
     </div>
-    <button @click="this.chainTracker.request()" :disabled="!this.device" class="btn btn-primary" style="min-width: 5rem">Update</button>
+    <button @click="this.requestChainLength()" :disabled="!this.device" class="btn btn-primary" style="min-width: 5rem">Update</button>
   </div>
   <PatchSelector :patches="this.patches" :key="this.forceRerender + this.patchRerender" :page_id="this.id" text_label="📂 Preset" class="m-2"/>
   <div class="row gx-1 mb-5">
@@ -190,7 +190,7 @@ import SliderCommand from "@/components/MidiComponents/SliderCommand.vue";
 import SelectCommand from "@/components/MidiComponents/SelectCommand.vue";
 import ColorPicker from "@/components/MidiComponents/ColorPicker.vue";
 import SwitchComponent from "@/components/MidiComponents/Switch.vue";
-import { chainFlag, MidiChainTracker } from "@/assets/js/MidiChain";
+import { CHAIN_LENGTH_COMMAND, chainFlag, MidiChainTracker } from "@/assets/js/MidiChain";
 import { decodeSetting, encodeSetting, SETTING_STATUS, SettingsProtocol } from "@/assets/js/SettingsProtocol";
 import { matchUndercoverColor } from "@/assets/js/UndercoverPalette";
 
@@ -409,8 +409,39 @@ export default  {
       this.patchRerender++;
     },
 
+    // Number of devices: info id 11 of the settings protocol, the old request for older firmware
+    async requestChainLength() {
+      if (!this.device) return
+      if (!this.settings_protocol_active) {
+        this.chainTracker.request();
+        return
+      }
+      await this.enqueueExchange(async () => {
+        for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
+          const answer = await this.settingsProtocol.get(chainFlag(0), CHAIN_LENGTH_COMMAND);
+          if (!answer) continue
+          if (answer.status === 0) this.chainTracker.setLength(Math.max(1, answer.value[0]));
+          else console.warn(`Chain length: ${SETTING_STATUS[answer.status] ?? answer.status}`);
+          return
+        }
+        console.warn("Chain length: no answer");
+      });
+    },
+
+    // The probe found out which protocol the device speaks, the chain is asked with it
+    protocolProbed(active) {
+      if (active) this.requestChainLength();
+      // The old request saves settings to flash, it isn't repeated while the device answers
+      else if (!this.chainTracker.linked) this.chainTracker.request();
+    },
+
     // CHANGED: a setting was changed on the device (button, weight, other commands)
     async settingChanged(device, id, value) {
+      // Chain length of the master is the length of the whole chain, slaves count only from themselves
+      if (id === CHAIN_LENGTH_COMMAND) {
+        if (device === 0) this.chainTracker.setLength(Math.max(1, value[0]));
+        return
+      }
       const name = Object.keys(ScalesSettings).find(key => ScalesSettings[key].id === id);
       if (!name) return
       const decoded = decodeSetting(ScalesSettings[name], value);
@@ -546,6 +577,8 @@ export default  {
     },
 
     deviceChanged(device) {
+      // An unplugged device stays in the list as a disconnected port, it is the same as no device
+      if (device && device.state !== "connected") device = null;
       if (!device || !this.device || device.id !== this.device.id) {
         this.target = 0;
       }
@@ -597,7 +630,8 @@ export default  {
     this.notificationTimers = {};
     this.settingsProtocol = new SettingsProtocol(
         (active) => this.settings_protocol_active = active,
-        (device, id, value) => this.settingChanged(device, id, value));
+        (device, id, value) => this.settingChanged(device, id, value),
+        (active) => this.protocolProbed(active));
     this.settingsProtocol.start();
 
     if (!localStorage.getItem(this.id)) {

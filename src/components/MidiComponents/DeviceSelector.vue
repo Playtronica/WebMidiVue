@@ -11,6 +11,14 @@
 // eslint-disable-next-line no-unused-vars
   import {sleep} from "@/assets/js/SysExCommand";
 
+  // Firmware version is info id 126 of the settings protocol (PLSDK 3.0):
+  // F0 14 0D 61 <req> 7E F7 -> F0 14 0D 68 <req> <status> 7E <major> <minor> <patch> F7.
+  // It is asked only when the old request got no answer: older firmware takes unknown commands as settings
+  const VERSION_ID = 126
+  const SETTINGS_GET = 0x61
+  const SETTINGS_VALUE = 0x68
+  const OLD_VERSION_ANSWER_MS = 1000
+
   export default {
     props: {
       regexName: {
@@ -74,9 +82,14 @@
 
         for (const [key, midi_output] of Object.entries(this.midiOut)) {
           setTimeout(() => {
-                midi_output.send([240, 20, 13, 126, key, 247])
+                midi_output.send([240, 20, 13, 126, Number(key), 247])
                 sleep(100)
           }, 3000)
+          // <req> is the number of the output, the answer is matched to it
+          setTimeout(() => {
+                if (this.versions[key] || this.midiOut[key] !== midi_output) return
+                midi_output.send([0xF0, 0x14, 0x0D, SETTINGS_GET, Number(key), VERSION_ID, 0xF7])
+          }, 3000 + OLD_VERSION_ANSWER_MS)
         }
 
 
@@ -85,9 +98,16 @@
       // Device Info answer, both formats are accepted:
       // old firmware: F0 0B 7E <id> <major> <minor> <patch> F7
       // new firmware: F0 14 0D 7E <id> <major> <minor> <patch> F7 (answers of slaves have key 0E, 0F... and are skipped)
+      // PLSDK 3.0: VALUE of info id 126, see VERSION_ID
       handleMidiMessage(event) {
         const data = event.data;
         if (data[0] !== 0xF0 || data[data.length - 1] !== 0xF7) return;
+
+        if (data.length === 11 && data[1] === 0x14 && data[2] === 0x0D && data[3] === SETTINGS_VALUE &&
+            data[5] === 0 && data[6] === VERSION_ID) {
+          this.versions[data[4]] = `v${data[7]}.${data[8]}.${data[9]}`
+          return;
+        }
 
         let info;
         if (data.length === 8 && data[1] === 0x0B) {
