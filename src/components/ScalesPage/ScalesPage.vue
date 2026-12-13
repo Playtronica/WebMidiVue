@@ -346,6 +346,8 @@ export default  {
       // Only the last requested read gets to the page
       const token = ++this.readToken;
       if (!this.device || !this.settings_protocol_active) return
+      // The device can answer before the presets are loaded, they would overwrite its values
+      await this.dataLoaded;
       const device = this.target === GENERAL_TARGET ? 0 : this.target;
       await this.enqueueExchange(async () => {
         if (token !== this.readToken) return
@@ -628,8 +630,11 @@ export default  {
     this.chainTracker.start();
     // Firmware with the new protocol answers its STATE request, the old commands are used otherwise
     this.notificationTimers = {};
+    let dataIsLoaded;
+    this.dataLoaded = new Promise((resolve) => dataIsLoaded = resolve);
     this.settingsProtocol = new SettingsProtocol(
         (active) => this.settings_protocol_active = active,
+        () => this.readFromDevice(),
         (device, id, value) => this.settingChanged(device, id, value),
         (active) => this.protocolProbed(active));
     this.settingsProtocol.start();
@@ -645,6 +650,7 @@ export default  {
     this.patch_id = parseInt(localStorage.getItem(this.id));
 
     await this.loadData()
+    dataIsLoaded();
     this.forceRerender++;
     this.page_is_inited = true
 

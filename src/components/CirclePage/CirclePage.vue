@@ -389,12 +389,10 @@ export default {
     },
   },
   watch: {
-    // New protocol: the form starts with the values of the device
     settings_protocol_active(active) {
       this.firmware_version = null;
       if (!active) return
       this.readFirmwareVersion();
-      this.readFromDevice();
     },
   },
   methods: {
@@ -542,6 +540,8 @@ export default {
       // Only the last requested read gets to the page
       const token = ++this.readToken;
       if (!this.device || !this.settings_protocol_active) return
+      // The device can answer before the presets are loaded, they would overwrite its values
+      await this.dataLoaded;
       await this.enqueueExchange(async () => {
         if (token !== this.readToken) return
         const values = await this.readSettings(() => token !== this.readToken);
@@ -751,8 +751,11 @@ export default {
   async created() {
     // Kept out of data(): MIDI port objects must not be wrapped in reactive proxies.
     // Firmware with the new protocol answers its STATE request, the old commands are used otherwise
+    let dataIsLoaded;
+    this.dataLoaded = new Promise((resolve) => dataIsLoaded = resolve);
     this.settingsProtocol = new SettingsProtocol(
         (active) => this.settings_protocol_active = active,
+        () => this.readFromDevice(),
         (device, id, value) => this.settingChanged(device, id, value));
     this.settingsProtocol.start();
 
@@ -767,6 +770,7 @@ export default {
     this.patch_id = parseInt(localStorage.getItem(this.id));
 
     await this.loadData()
+    dataIsLoaded();
     this.forceRerender++;
   },
   mounted() {

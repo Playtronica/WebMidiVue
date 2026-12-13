@@ -75,9 +75,11 @@ export class SettingsProtocol {
     deviceInputs = new Set()
     listenedInputs = new Set()
 
+    // onConnected() is called every time a device with this protocol is connected: the page reads its settings there
     // onProbed(active) is called after every probe, also when the result is the same as before
-    constructor(onActiveChanged, onChanged = null, onProbed = null) {
+    constructor(onActiveChanged, onConnected, onChanged = null, onProbed = null) {
         this.onActiveChanged = onActiveChanged
+        this.onConnected = onConnected
         this.onChanged = onChanged
         this.onProbed = onProbed
         this.messageHandler = (event) => this.handleMessage(event)
@@ -127,6 +129,10 @@ export class SettingsProtocol {
     }
 
     setOutput(output) {
+        // An unplugged device stays in the list as a disconnected port, it is the same as no device:
+        // it has to be probed and read again when it comes back
+        if (output && output.state === "disconnected") output = null
+
         // DeviceSelector re-emits the same device on every port state change, the probe isn't restarted then
         if (output && this.output && output.id === this.output.id && (this.active || this.probing)) return
 
@@ -156,6 +162,7 @@ export class SettingsProtocol {
         console.log(`Protocol: ${active ? "settings by id" : "legacy commands"}`)
         this.setActive(active)
         if (this.onProbed) this.onProbed(active)
+        if (active) this.onConnected()
     }
 
     setActive(active) {
