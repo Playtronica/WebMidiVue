@@ -8,17 +8,23 @@ const REQ_SET = 0x62
 const REQ_STATE = 0x63
 const REQ_SAVE = 0x64
 const REQ_ACTION = 0x65
+const REQ_GET_ITEM = 0x66
+const REQ_SET_ITEM = 0x67
 
 const ANS_VALUE = 0x68
 const ANS_CHANGED = 0x69
 const ANS_STATE = 0x6A
 const ANS_ACTION = 0x6B
+const ANS_ITEM = 0x6C
+const ANS_ITEM_CHANGED = 0x6D
 
-export const SETTING_STATUS = ["OK", "unknown id", "wrong length", "out of range", "can't be set"]
+export const SETTING_STATUS = ["OK", "unknown id", "wrong length", "out of range", "can't be set", "unknown index"]
 export const ACTIONS = {reboot: 0, bootloader: 1, factoryReset: 2, eraseToBootloader: 3}
 
 // Lowest protocol version this page knows
 const MIN_VERSION = 1
+// Version with lists: getList, setItem
+export const LISTS_VERSION = 2
 // Old firmware doesn't answer the probe, then the old commands are used.
 // After a page reload the device can be busy (the chain length request saves settings to flash),
 // so the probe is repeated a few times
@@ -74,6 +80,13 @@ export class SettingsProtocol {
     // Inputs that answered requests to the selected output, CHANGED of other USB devices is skipped
     deviceInputs = new Set()
     listenedInputs = new Set()
+    // Set by a page that needs them, called only for the selected device and its chain:
+    // onItem(device, id, index, value) - an item of a list, changed on the device or asked for by any page
+    // onForeignValue(device, id, value) - an answer to another page
+    // onMidiMessage(data) - everything but SysEx
+    onItem = null
+    onForeignValue = null
+    onMidiMessage = null
 
     // onConnected() is called every time a device with this protocol is connected: the page reads its settings there
     // onProbed(active) is called after every probe, also when the result is the same as before
@@ -210,6 +223,16 @@ export class SettingsProtocol {
         return this.request(flag, REQ_SET, [id, ...value], ANSWER_TIMEOUT_MS, false, id)
     }
 
+    // Items of a list: {values: [ITEM...], state: STATE}, or {status} if the device has no such list
+    getList(flag, id) {
+        return this.request(flag, REQ_GET_ITEM, [id], ALL_ANSWER_TIMEOUT_MS, true, id)
+    }
+
+    // ITEM: {status, id, index, value: [groups...]}
+    setItem(flag, id, index, value) {
+        return this.request(flag, REQ_SET_ITEM, [id, index, ...value], ANSWER_TIMEOUT_MS, false, id)
+    }
+
     // STATE: {version, count, generation, dirty}
     state(flag, timeout = ANSWER_TIMEOUT_MS) {
         return this.request(flag, REQ_STATE, [], timeout)
@@ -226,6 +249,10 @@ export class SettingsProtocol {
 
     handleMessage(event) {
         const data = event.data
+        if (data[0] < 0xF0) {
+            if (this.onMidiMessage && this.active && this.deviceInputs.has(event.target.id)) this.onMidiMessage(data)
+            return
+        }
         if (data.length < 6 ||
             data[0] !== 0xF0 ||
             data[1] !== KEY_FIRST ||
@@ -239,10 +266,23 @@ export class SettingsProtocol {
             }
             return
         }
+        const known = this.active && this.deviceInputs.has(event.target.id)
+        if (command === ANS_ITEM_CHANGED) {
+            if (known && this.onItem) this.onItem(data[2] - KEY_SECOND, data[4], data[5], Array.from(data.slice(6, -1)))
+            return
+        }
+        if (command === ANS_ITEM && data.length > 9 && known && this.onItem) {
+            this.onItem(data[2] - KEY_SECOND, data[6], data[7], Array.from(data.slice(8, -1)))
+        }
 
         const key = `${data[2]}:${data[4]}`
         const request = this.pending.get(key)
-        if (!request) return
+        if (!request) {
+            if (command === ANS_VALUE && data.length > 8 && known && this.onForeignValue) {
+                this.onForeignValue(data[2] - KEY_SECOND, data[6], Array.from(data.slice(7, -1)))
+            }
+            return
+        }
 
         if (command === ANS_VALUE && data.length >= 8) {
             const value = {status: data[5], id: data[6], value: Array.from(data.slice(7, -1))}
@@ -254,6 +294,17 @@ export class SettingsProtocol {
                 request.timer = setTimeout(() => this.finish(key, null), request.timeout)
             } else {
                 this.finish(key, value)
+            }
+        } else if (command === ANS_ITEM && data.length >= 9) {
+            const item = {status: data[5], id: data[6], index: data[7], value: Array.from(data.slice(8, -1))}
+            if (item.id !== request.id) return
+            this.deviceInputs.add(event.target.id)
+            if (request.values && item.status === 0) {
+                request.values.push(item)
+                clearTimeout(request.timer)
+                request.timer = setTimeout(() => this.finish(key, null), request.timeout)
+            } else {
+                this.finish(key, item)
             }
         } else if (command === ANS_STATE && data.length >= 14) {
             this.deviceInputs.add(event.target.id)
