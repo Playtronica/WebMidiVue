@@ -2,7 +2,7 @@
   <div class="note-map">
     <p v-if="!active" class="text-center m-3">Connect Scales to see the note map.</p>
     <p v-else-if="supported === false" class="text-center m-3">
-      This firmware has no note map. Update the firmware to use it.
+      {{ oldStyle ? "This firmware has no note map." : "This firmware has no note map, or an older one: try Note Map (old style), or update the firmware." }}
     </p>
     <p v-else-if="supported === null" class="text-center m-3">
       {{ loading ? "Reading the note map…" : "Scales did not answer. Press READ to try again." }}
@@ -11,9 +11,9 @@
     <template v-else>
       <div class="d-flex flex-wrap align-items-center justify-content-between gap-3 mb-3">
         <div class="form-check form-switch fs-5 mb-0">
-          <input id="note-map-on" class="form-check-input" type="checkbox" role="switch" :checked="on" :disabled="busy"
+          <input :id="`${idPrefix}on`" class="form-check-input" type="checkbox" role="switch" :checked="on" :disabled="busy"
                  @change="setOn($event.target.checked)">
-          <label class="form-check-label" for="note-map-on">Play learned objects</label>
+          <label class="form-check-label" :for="`${idPrefix}on`">Play learned objects</label>
         </div>
         <div class="text-end">
           <div class="weight">{{ weight === null ? "–" : grams(weight) }}</div>
@@ -85,16 +85,16 @@
 
       <div class="row">
         <div class="col-md mb-3">
-          <label for="note-map-settle" class="form-label">Wait before a new note: {{ settle }} ms</label>
-          <input id="note-map-settle" v-model.number="settle" type="range" class="form-range" min="0" max="2000" step="10"
+          <label :for="`${idPrefix}settle`" class="form-label">Wait before a new note: {{ settle }} ms</label>
+          <input :id="`${idPrefix}settle`" v-model.number="settle" type="range" class="form-range" min="0" max="2000" step="10"
                  @change="setRuntime(SETTLE_ID, settle)">
           <div v-if="settle === 0" class="small text-secondary">With 0 ms a press changes the note and does not bend it.</div>
         </div>
         <div class="col-md mb-3">
-          <label for="note-map-bend" class="form-label">
+          <label :for="`${idPrefix}bend`" class="form-label">
             Press for the full bend: {{ bendRange ? grams(bendRange * 100) : "bend is off" }}
           </label>
-          <input id="note-map-bend" v-model.number="bendRange" type="range" class="form-range" min="0" max="5000" step="10"
+          <input :id="`${idPrefix}bend`" v-model.number="bendRange" type="range" class="form-range" min="0" max="5000" step="10"
                  @change="setRuntime(BEND_RANGE_ID, bendRange)">
         </div>
       </div>
@@ -122,10 +122,11 @@
 <script>
 import NoteInput from "@/components/ScalesPage/NoteInput.vue"
 import { chainFlag } from "@/assets/js/MidiChain"
-import { fromGroups, LISTS_VERSION, toGroups } from "@/assets/js/SettingsProtocol"
+import { fromGroups, toGroups } from "@/assets/js/SettingsProtocol"
 import {
-  BEND_RANGE_ID, calibration, decodePoint, DEFAULT_COUNTS_PER_GRAM, encodePoint, formatGrams, MAX_NOTE, MAX_POINTS,
-  MIN_WEIGHT, NO_NOTE, NOTE_MAP_ON_ID, noteName, noteZones, POINTS_ID, setCountsPerGram, SETTLE_ID, zoneAt
+  BEND_RANGE_ID, calibration, DEFAULT_COUNTS_PER_GRAM, formatGrams, MAX_NOTE, MAX_POINTS, MIN_WEIGHT, NO_NOTE,
+  NOTE_MAP_ON_ID, NoteMapList, NoteMapOldStyle, noteName, noteZones, POINTS_ID, decodePoint, setCountsPerGram,
+  SETTLE_ID, WEIGHT_STREAM_ID, zoneAt
 } from "@/assets/js/NoteMap"
 
 const FIRST_NOTE = 60
@@ -152,6 +153,8 @@ export default {
     exchange: {type: Function, required: true},
     // Slaves play on channel 1 instead of their own
     oneChannel: {type: Boolean, default: false},
+    // Sasha's own commands instead of the lists of the settings protocol: for his firmware and visualizer
+    oldStyle: {type: Boolean, default: false},
   },
   data() {
     return {
@@ -171,10 +174,16 @@ export default {
       noteInputsKey: 0,
       confirmClear: false,
       knownGrams: null,
+      // Old style: the weight sent by the device on USB
+      oldWeight: null,
     }
   },
   computed: {
+    idPrefix() {
+      return this.oldStyle ? "note-map-old-" : "note-map-"
+    },
     weight() {
+      if (this.oldStyle) return this.device === 0 ? this.oldWeight : null
       return this.weights[this.device] ?? null
     },
     zones() {
@@ -228,6 +237,7 @@ export default {
       return `${value > 0 ? "+" : ""}${value}%`
     },
     weightBlocked() {
+      if (this.oldStyle && this.device !== 0) return "Old style: only Master sends its weight"
       if (this.weight === null) return "Waiting for the weight…"
       if (this.weight < MIN_WEIGHT) return `Put an object on the scales, ${Math.ceil(MIN_WEIGHT / this.calibration.countsPerGram)} g or heavier`
       return this.steady ? "" : "Hold still…"
@@ -292,36 +302,37 @@ export default {
       this.loading = true
       await this.exchange(async () => {
         if (cancelled()) return
-        // Firmware without lists doesn't answer such a request at all
-        const state = await this.request((flag) => this.protocol.state(flag), device)
+        const supported = await this.request((flag) => this.backend.supported(flag), device)
         if (cancelled()) return
-        if (state && state.version < LISTS_VERSION) {
-          this.supported = false
+        if (!supported) {
+          // false - the firmware has no note map, null - no answer
+          this.supported = supported === false ? false : null
           return
         }
-        const list = await this.request((flag) => this.protocol.getList(flag, POINTS_ID), device)
+        const points = await this.request((flag) => this.backend.points(flag), device)
         if (cancelled()) return
-        if (!list?.values) {
-          // No answer, or another device
-          this.supported = list ? false : null
-          return
-        }
+        if (!points) return
         for (const id of Object.keys(SETTING_GROUPS).map(Number)) {
           const answer = await this.request((flag) => this.protocol.get(flag, id), device)
           if (cancelled()) return
           if (answer?.status === 0) this.applySetting(id, answer.value)
         }
-        this.points = list.values.map((item) => decodePoint(item.index, item.value)).filter((point) => point)
+        this.points = points
+        if (this.oldStyle && device === 0) {
+          this.oldStream = true
+          await this.request((flag) => this.protocol.set(flag, WEIGHT_STREAM_ID, [1]), device)
+        }
         this.supported = true
       })
       if (token !== this.loadToken) return
       this.loading = false
     },
 
+    // send(flag) returns null when there is no answer
     async request(send, device) {
       for (let attempt = 0; attempt < REQUEST_ATTEMPTS; attempt++) {
         const answer = await send(chainFlag(device))
-        if (answer) return answer
+        if (answer !== null && answer !== undefined) return answer
       }
       return null
     },
@@ -346,10 +357,25 @@ export default {
 
     // An item of a list: changed by this page, by another one or on the device
     itemReceived(device, id, index, value) {
-      if (device !== this.device || id !== POINTS_ID) return
-      const point = decodePoint(index, value)
+      if (!this.oldStyle && id === POINTS_ID) this.pointReceived(device, decodePoint(index, value), index)
+    },
+
+    pointReceived(device, point, index) {
+      if (device !== this.device) return
       const others = this.points.filter((item) => item.index !== index)
       this.points = point ? [...others, point] : others
+    },
+
+    // Own commands of the firmware: only the old style uses them
+    deviceMessage(device, command, body) {
+      if (this.oldStyle) this.backend.handleMessage(device, command, body)
+    },
+
+    // The page is left: there is no time to wait for the answer
+    stopOldStream() {
+      if (!this.oldStream) return
+      this.oldStream = false
+      this.protocol.set(chainFlag(0), WEIGHT_STREAM_ID, [0]).catch(() => {})
     },
 
     midiMessage(data) {
@@ -381,15 +407,14 @@ export default {
       return !!done
     },
 
-    async setPoint(device, {index, note, weight}) {
-      const answer = await this.request(
-          (flag) => this.protocol.setItem(flag, POINTS_ID, index, encodePoint({note, weight})), device)
-      return answer?.status === 0
+    async setPoint(device, point) {
+      return await this.request((flag) => this.backend.setPoint(flag, point), device) === true
     },
 
     async learn(index) {
       const {note, weight} = this
-      if (!await this.change((device) => this.setPoint(device, {index, note, weight}))) return
+      const learnt = (device) => this.request((flag) => this.backend.learn(flag, {index, note, weight}), device)
+      if (!await this.change(async (device) => await learnt(device) === true)) return
       // Next white key for the next object
       let next = note + 1
       while (noteName(next).includes("♯")) next++
@@ -437,12 +462,27 @@ export default {
     // Not reactive: used only between the messages
     this.samples = []
     this.loadToken = 0
+    this.oldStream = false
+    this.backend = this.oldStyle
+        ? new NoteMapOldStyle(this.protocol, {
+          onWeight: (device, weight) => {
+            if (device === 0) this.oldWeight = weight
+          },
+          onPoint: (device, point, index) => this.pointReceived(device, point, index),
+          onCleared: (device) => {
+            if (device === this.device) this.points = []
+          },
+        })
+        : new NoteMapList(this.protocol)
   },
   mounted() {
     this.steadyTimer = setInterval(() => this.checkSteady(), 200)
+    window.addEventListener("pagehide", this.stopOldStream)
   },
   beforeUnmount() {
     clearInterval(this.steadyTimer)
+    window.removeEventListener("pagehide", this.stopOldStream)
+    this.stopOldStream()
   },
 }
 </script>
