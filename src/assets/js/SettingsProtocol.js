@@ -82,9 +82,11 @@ export class SettingsProtocol {
     listenedInputs = new Set()
     // Set by a page that needs them, called only for the selected device and its chain:
     // onItem(device, id, index, value) - an item of a list, changed on the device or asked for by any page
+    // onDeviceMessage(device, command, body) - other SysEx of the device (own commands of the firmware)
     // onForeignValue(device, id, value) - an answer to another page
     // onMidiMessage(data) - everything but SysEx
     onItem = null
+    onDeviceMessage = null
     onForeignValue = null
     onMidiMessage = null
 
@@ -223,6 +225,11 @@ export class SettingsProtocol {
         return this.request(flag, REQ_SET, [id, ...value], ANSWER_TIMEOUT_MS, false, id)
     }
 
+    // Message without <req>, for own commands of the firmware
+    send(flag, message) {
+        if (this.output) this.output.send([0xF0, ...flag, ...message, 0xF7])
+    }
+
     // Items of a list: {values: [ITEM...], state: STATE}, or {status} if the device has no such list
     getList(flag, id) {
         return this.request(flag, REQ_GET_ITEM, [id], ALL_ANSWER_TIMEOUT_MS, true, id)
@@ -267,6 +274,10 @@ export class SettingsProtocol {
             return
         }
         const known = this.active && this.deviceInputs.has(event.target.id)
+        if (command < ANS_VALUE || command > ANS_ITEM_CHANGED) {
+            if (known && this.onDeviceMessage) this.onDeviceMessage(data[2] - KEY_SECOND, command, Array.from(data.slice(4, -1)))
+            return
+        }
         if (command === ANS_ITEM_CHANGED) {
             if (known && this.onItem) this.onItem(data[2] - KEY_SECOND, data[4], data[5], Array.from(data.slice(6, -1)))
             return

@@ -9,19 +9,16 @@
   </div>
   <h1 class="text-center">Scales change settings</h1>
   <DeviceSelector regex-name="Scales" @device_changed="this.deviceChanged" text_label="🔌 Select Device" class="m-2" check-versions-flag/>
-  <ChainDevices
-      ref="chainDevices"
-      class="m-2"
-      :connected="!!this.device"
-      :protocol="this.settingsProtocol"
-      :active="this.settings_protocol_active"
-      :chain-length="this.chain_length"
-      :targets="this.targets"
-      :exchange="this.enqueueExchange"
-      :weights="this.weights"
-      @select="(targets) => this.targets = targets"
-      @update="this.requestChainLength()"
-  />
+  <div class="d-flex m-2">
+    <div class="form-floating flex-grow-1 me-2">
+      <select v-model.number="this.target" class="form-control" :disabled="this.chain_length <= 1">
+        <option :value="GENERAL_TARGET">General</option>
+        <option v-for="n in this.chain_length" :key="n" :value="n - 1">{{ n === 1 ? "Master" : `Slave ${n - 1}` }}</option>
+      </select>
+      <label>🔗 Target Device ({{ this.chain_length }} in chain)</label>
+    </div>
+    <button @click="this.requestChainLength()" :disabled="!this.device" class="btn btn-primary" style="min-width: 5rem">Update</button>
+  </div>
   <PatchSelector :patches="this.patches" :key="this.forceRerender + this.patchRerender" :page_id="this.id" text_label="📂 Preset" class="m-2"/>
   <div class="row gx-1 mb-5">
     <div class="col">
@@ -74,23 +71,6 @@
                 class="m-3"
             />
 
-          </template>
-        </GroupOfCommands>
-      </template>
-    </BootstrapCollapse>
-
-    <BootstrapCollapse name_of_collapse="Note Map">
-      <template v-slot:objects>
-        <GroupOfCommands>
-          <template v-slot:objects>
-            <NoteMap
-                ref="noteMap"
-                :protocol="this.settingsProtocol"
-                :active="this.settings_protocol_active"
-                :weights="this.weights"
-                :exchange="this.enqueueExchange"
-                :one-channel="!!this.commands_data.one_channel_mode.value"
-            />
           </template>
         </GroupOfCommands>
       </template>
@@ -210,18 +190,16 @@ import SliderCommand from "@/components/MidiComponents/SliderCommand.vue";
 import SelectCommand from "@/components/MidiComponents/SelectCommand.vue";
 import ColorPicker from "@/components/MidiComponents/ColorPicker.vue";
 import SwitchComponent from "@/components/MidiComponents/Switch.vue";
-import ChainDevices from "@/components/ScalesPage/ChainDevices.vue";
-import NoteMap from "@/components/ScalesPage/NoteMap.vue";
 import { CHAIN_LENGTH_COMMAND, chainFlag, MidiChainTracker } from "@/assets/js/MidiChain";
 import { decodeSetting, encodeSetting, SETTING_STATUS, SettingsProtocol } from "@/assets/js/SettingsProtocol";
 import { matchUndercoverColor } from "@/assets/js/UndercoverPalette";
 
+// Target value that sends the command to every device in the chain
+const GENERAL_TARGET = -1;
 // Pause between copies of one command sent to different devices of the chain
 const CHAIN_SEND_DELAY_MS = 100;
 // A device saving to flash can miss a request, it is repeated when there is no answer
 const REQUEST_ATTEMPTS = 3;
-// The device tells about a change of the chain itself, but the message can be lost
-const CHAIN_CHECK_MS = 2000;
 // How long a notification about a setting changed on the device is shown
 const NOTIFICATION_MS = 3000;
 // Names of settings in notifications
@@ -242,8 +220,6 @@ const SETTING_LABELS = {
 
 export default  {
   components: {
-    NoteMap,
-    ChainDevices,
     SwitchComponent,
     ColorPicker,
     SelectCommand,
@@ -267,16 +243,15 @@ export default  {
   },
   computed: {
     targetFlags() {
-      return [...this.targets].sort((a, b) => a - b).map(chainFlag);
-    },
-    // The page shows settings of one device, the first selected
-    shownDevice() {
-      return this.targets[0];
+      if (this.target === GENERAL_TARGET) {
+        return Array.from({length: this.chain_length}, (_, n) => chainFlag(n));
+      }
+      return [chainFlag(this.target)];
     },
   },
   watch: {
-    // New protocol: the page shows settings of the selected device
-    shownDevice() {
+    // New protocol: the page shows settings of the selected device (General reads the master)
+    target() {
       this.readFromDevice();
     },
   },
@@ -366,22 +341,19 @@ export default  {
       }
     },
 
-    // Loads settings of the shown device into the current preset
+    // Loads settings of the target (the master for General) into the current preset
     async readFromDevice() {
       // Only the last requested read gets to the page
       const token = ++this.readToken;
       if (!this.device || !this.settings_protocol_active) return
       // The device can answer before the presets are loaded, they would overwrite its values
       await this.dataLoaded;
-      const device = this.shownDevice;
+      const device = this.target === GENERAL_TARGET ? 0 : this.target;
       await this.enqueueExchange(async () => {
         if (token !== this.readToken) return
         const values = await this.readSettings(device, () => token !== this.readToken);
         if (token === this.readToken) await this.applyReadValues(values);
       });
-      if (token !== this.readToken) return
-      await this.$refs.noteMap?.load(device);
-      await this.$refs.chainDevices?.sync();
     },
 
     // Returns {name: value} of the settings the device answered with
@@ -458,24 +430,11 @@ export default  {
       });
     },
 
-    async checkChain() {
-      if (this.chainCheckActive || !this.settings_protocol_active || document.hidden) return
-      this.chainCheckActive = true;
-      await this.requestChainLength();
-      this.chainCheckActive = false;
-    },
-
     // The probe found out which protocol the device speaks, the chain is asked with it
     protocolProbed(active) {
       if (active) this.requestChainLength();
       // The old request saves settings to flash, it isn't repeated while the device answers
       else if (!this.chainTracker.linked) this.chainTracker.request();
-    },
-
-    // Note map and weight: they are not a part of the presets
-    valueReceived(device, id, value) {
-      this.$refs.noteMap?.settingChanged(device, id, value);
-      this.$refs.chainDevices?.valueReceived(device, id, value);
     },
 
     // CHANGED: a setting was changed on the device (button, weight, other commands)
@@ -485,13 +444,14 @@ export default  {
         if (device === 0) this.chainTracker.setLength(Math.max(1, value[0]));
         return
       }
-      this.valueReceived(device, id, value);
       const name = Object.keys(ScalesSettings).find(key => ScalesSettings[key].id === id);
       if (!name) return
       const decoded = decodeSetting(ScalesSettings[name], value);
       this.notify(device, name, decoded);
 
-      if (device !== this.shownDevice) return
+      // The page shows the selected device (the master for General)
+      const shown = this.target === GENERAL_TARGET ? 0 : this.target;
+      if (device !== shown) return
 
       this.commands_data[name].set_value(decoded);
       if (name === "undercover_color") {
@@ -622,7 +582,7 @@ export default  {
       // An unplugged device stays in the list as a disconnected port, it is the same as no device
       if (device && device.state !== "connected") device = null;
       if (!device || !this.device || device.id !== this.device.id) {
-        this.targets = [0];
+        this.target = 0;
       }
       this.device = device;
       this.chainTracker.setOutput(device);
@@ -631,21 +591,21 @@ export default  {
 
     chainLengthChanged(length) {
       this.chain_length = length;
-      // Disconnected slaves are not selected any more, the master is selected if nothing is left
-      const targets = this.targets.filter((target) => target < length);
-      if (targets.length < this.targets.length) this.targets = targets.length ? targets : [0];
+      // Selected slave was disconnected - fall back to the master
+      if (this.target !== GENERAL_TARGET && this.target >= length) {
+        this.target = 0;
+      }
     },
   },
   data() {
     return {
+      GENERAL_TARGET,
       page_is_inited: false,
       device: null,
       chain_length: 1,
       settings_protocol_active: false,
-      // {device: sensor counts}, filled by ChainDevices
-      weights: {},
       notifications: [],
-      targets: [0],
+      target: 0,
       exchangeQueue: Promise.resolve(),
       readToken: 0,
       forceRerender: 0,
@@ -670,8 +630,6 @@ export default  {
     this.chainTracker.start();
     // Firmware with the new protocol answers its STATE request, the old commands are used otherwise
     this.notificationTimers = {};
-    this.chainCheckActive = false;
-    this.chainCheckTimer = setInterval(() => this.checkChain(), CHAIN_CHECK_MS);
     let dataIsLoaded;
     this.dataLoaded = new Promise((resolve) => dataIsLoaded = resolve);
     this.settingsProtocol = new SettingsProtocol(
@@ -679,9 +637,6 @@ export default  {
         () => this.readFromDevice(),
         (device, id, value) => this.settingChanged(device, id, value),
         (active) => this.protocolProbed(active));
-    this.settingsProtocol.onItem = (...item) => this.$refs.noteMap?.itemReceived(...item);
-    this.settingsProtocol.onForeignValue = (...value) => this.valueReceived(...value);
-    this.settingsProtocol.onMidiMessage = (data) => this.$refs.noteMap?.midiMessage(data);
     this.settingsProtocol.start();
 
     if (!localStorage.getItem(this.id)) {
@@ -723,7 +678,6 @@ export default  {
 
   },
   beforeUnmount() {
-    clearInterval(this.chainCheckTimer);
     this.chainTracker.stop();
     this.settingsProtocol.stop();
     Object.values(this.notificationTimers).forEach(clearTimeout);
