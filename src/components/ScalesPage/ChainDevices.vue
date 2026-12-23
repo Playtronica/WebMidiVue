@@ -7,11 +7,12 @@
               :aria-pressed="block.selected" @click="select(block.device, $event)">
         <span class="d-block">{{ block.name }}</span>
         <span class="device-weight">{{ block.text }}</span>
+        <span v-if="block.version" class="d-block small">{{ block.version }}</span>
       </button>
     </div>
     <div v-if="chainLength > 1" class="small text-secondary mt-1">
       <template v-if="targets.length > 1">
-        Changes go to all selected devices. The page shows {{ deviceName(targets[0]) }}, Note Map changes only it.
+        Changes and firmware updates go to all selected devices. The page shows {{ deviceName(targets[0]) }}, Note Map changes only it.
       </template>
       <template v-else>{{ addKey }}+click to select several devices, Shift+click to select a row of them.</template>
     </div>
@@ -25,8 +26,10 @@ import { fromGroups } from "@/assets/js/SettingsProtocol"
 import { formatGrams, WEIGHT_ID, WEIGHT_STREAM_ID } from "@/assets/js/NoteMap"
 
 const REQUEST_ATTEMPTS = 3
+// Info id of the firmware version: major, minor, patch
+const VERSION_ID = 126
 
-// Devices of the chain with their weights, the selected ones get the settings of the page.
+// Devices of the chain with their weights and firmware versions, the selected ones get the settings of the page.
 // The devices send the weight themselves while the page is open
 export default {
   name: "ChainDevices",
@@ -42,6 +45,8 @@ export default {
     exchange: {type: Function, required: true},
     // {device: sensor counts}, shared with the note map. Devices with an older firmware are not here
     weights: {type: Object, required: true},
+    // {device: "v1.2.3"}, shared with the firmware update. Devices which didn't answer are not here
+    versions: {type: Object, required: true},
   },
   emits: ["select", "update"],
   computed: {
@@ -51,6 +56,7 @@ export default {
         selected: this.targets.includes(device),
         name: this.deviceName(device),
         text: device in this.weights ? formatGrams(this.weights[device]) : "–",
+        version: this.versions[device],
       }))
     },
     devices() {
@@ -89,19 +95,38 @@ export default {
       if (targets.length) this.$emit("select", targets)
     },
 
-    // Turns the weight on in every device: after a connection, and again after a read, a restarted device has it off
+    // Reads the version and turns the weight on in every device: after a connection, and again after a read,
+    // a restarted device has it off
     async sync() {
       const token = ++this.syncToken
       const count = this.active ? this.chainLength : 0
       for (const device of this.devices) {
         if (device >= count) this.forget(device)
       }
+      for (const device of Object.keys(this.versions)) {
+        if (device >= count) this.setVersion(device, null)
+      }
       for (let device = 0; device < count; device++) {
         await this.exchange(async () => {
-          if (token === this.syncToken) await this.turnOn(device)
+          if (token !== this.syncToken) return
+          await this.readVersion(device)
+          await this.turnOn(device)
         })
       }
     },
+
+    async readVersion(device) {
+      const answer = await this.request(() => this.protocol.get(chainFlag(device), VERSION_ID))
+      this.setVersion(device, answer?.status === 0 ? `v${answer.value.join(".")}` : null)
+    },
+
+    // The object is shared with the page on purpose
+    /* eslint-disable vue/no-mutating-props */
+    setVersion(device, version) {
+      if (version) this.versions[device] = version
+      else delete this.versions[device]
+    },
+    /* eslint-enable vue/no-mutating-props */
 
     async turnOn(device) {
       const flag = chainFlag(device)

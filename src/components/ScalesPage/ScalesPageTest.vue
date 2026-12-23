@@ -19,6 +19,7 @@
       :targets="this.targets"
       :exchange="this.enqueueExchange"
       :weights="this.weights"
+      :versions="this.versions"
       @select="(targets) => this.targets = targets"
       @update="this.requestChainLength()"
   />
@@ -34,7 +35,18 @@
       <button @click="this.createPreset" class="btn btn-primary w-100 h-100">SAVE</button>
     </div>
     <div class="col">
-      <UpdateFirmwareComponent class="w-100 h-100" text="🔄 Update Firmware" repo="Playtronica/scales-releases" :device="this.device"/>
+      <MidiUpdateComponent
+          class="w-100 h-100"
+          text="🔄 Update Firmware"
+          repo="Playtronica/scales-releases"
+          :device="this.device"
+          :exchange="this.enqueueExchange"
+          product="Scales"
+          :targets="this.targets"
+          :versions="this.versions"
+          :bootloader="this.settings_protocol_active ? this.toBootloader : null"
+          @updated="this.$refs.chainDevices?.sync()"
+      />
     </div>
 
     <div class="col">
@@ -224,7 +236,7 @@ import FileDropArea from "@/components/MidiComponents/FileDropArea.vue";
 import GroupOfCommands from "@/components/MidiComponents/GroupOfCommands.vue";
 import PatchSelector from "@/components/MidiComponents/PatchSelector.vue";
 import DeviceSelector from "@/components/MidiComponents/DeviceSelector.vue";
-import UpdateFirmwareComponent from "@/components/MidiComponents/UpdateFirmwareComponent.vue";
+import MidiUpdateComponent from "@/components/MidiComponents/MidiUpdateComponent.vue";
 import LoaderComponent from "@/components/MidiComponents/LoaderComponent.vue";
 import BootstrapCollapse from "@/components/BootstrapCollapse.vue";
 import {ScalesCommandsData, ScalesDb, ScalesSettings} from "@/components/ScalesPage/ScalesIDB";
@@ -235,7 +247,7 @@ import SwitchComponent from "@/components/MidiComponents/Switch.vue";
 import ChainDevices from "@/components/ScalesPage/ChainDevices.vue";
 import NoteMap from "@/components/ScalesPage/NoteMap.vue";
 import { CHAIN_LENGTH_COMMAND, chainFlag, MidiChainTracker } from "@/assets/js/MidiChain";
-import { decodeSetting, encodeSetting, SETTING_STATUS, SettingsProtocol } from "@/assets/js/SettingsProtocol";
+import { ACTIONS, decodeSetting, encodeSetting, SETTING_STATUS, SettingsProtocol } from "@/assets/js/SettingsProtocol";
 import { matchUndercoverColor } from "@/assets/js/UndercoverPalette";
 
 // Pause between copies of one command sent to different devices of the chain
@@ -272,7 +284,7 @@ export default  {
     SliderCommand,
     BootstrapCollapse,
     LoaderComponent,
-    UpdateFirmwareComponent,
+    MidiUpdateComponent,
     DeviceSelector,
     PatchSelector,
     GroupOfCommands,
@@ -434,6 +446,11 @@ export default  {
         else values[name] = value;
       }
       return values;
+    },
+
+    // Not in the queue of exchanges: the browser lets the page choose a USB device only right after a click
+    toBootloader() {
+      this.settingsProtocol.action(chainFlag(0), ACTIONS.bootloader);
     },
 
     async readSetting(flag, name) {
@@ -668,6 +685,8 @@ export default  {
       settings_protocol_active: false,
       // {device: sensor counts}, filled by ChainDevices
       weights: {},
+      // {device: "v1.2.3"}, filled by ChainDevices
+      versions: {},
       notifications: [],
       targets: [0],
       exchangeQueue: Promise.resolve(),
