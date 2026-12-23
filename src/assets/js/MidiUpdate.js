@@ -5,14 +5,17 @@ import { KEY_FIRST, KEY_SECOND } from "@/assets/js/MidiChain"
 import { appId } from "@/assets/js/Uf2"
 
 const COMMAND = 0x70
-// 1 was before the boot loader, such a device needs another firmware
-const PROTOCOL = 2
+// 1 was before the boot loader, such a device needs another firmware.
+// Since 3 parts have a checksum, and devices of the chain pass them to each other faster
+const PROTOCOLS = [2, 3]
+export const PROTOCOL_CHECKED = 3
 
 const HELLO = 0
 const BEGIN = 1
 const DATA = 2
 const COMMIT = 3
 const ABORT = 4
+const DATA_CHECKED = 5
 
 const STATUS = ["OK", "wrong state", "wrong size", "wrong order", "flash error", "wrong checksum",
     "not a firmware of this device", "broken message"]
@@ -31,7 +34,7 @@ const ATTEMPTS = 4
 const RESTART_PAUSE_MS = 3000
 const RESTART_TIMEOUT_MS = 70000
 const RESTART_CHECK_MS = 500
-// A message with a part of the firmware goes 80 ms between two devices of the chain
+// A message with a part of the firmware goes 80 ms between two devices of the chain, or 3 ms if both can do it
 const CHAIN_STEP_MS = 100
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -84,8 +87,9 @@ export class MidiUpdate {
     // null - the firmware of the device can't be updated over MIDI
     async hello(attempts = 2) {
         const answer = await this.request(HELLO, [], {attempts, timeout: HELLO_TIMEOUT_MS})
-        if (!answer || answer[1] !== PROTOCOL) return null
+        if (!answer || !PROTOCOLS.includes(answer[1])) return null
         return {
+            protocol: answer[1],
             busy: answer[2] !== 0,
             chunk: fromGroupsHigh(answer.slice(3, 5)),
             maxSize: fromGroupsHigh(answer.slice(5, 9)),
@@ -104,10 +108,14 @@ export class MidiUpdate {
             this.check(await this.request(BEGIN, [...toGroupsHigh(image.length, 4), ...toGroupsHigh(crc32(image), 5)]))
             for (let part = 0, at = 0; at < image.length; part++, at += device.chunk) {
                 if (this.cancelled) throw new Error("Cancelled")
-                const body = [...toGroupsHigh(part, 2), ...pack7(image.slice(at, at + device.chunk))]
+                const number = toGroupsHigh(part, 2)
+                const data = pack7(image.slice(at, at + device.chunk))
+                const checked = device.protocol >= PROTOCOL_CHECKED
+                const body = checked ? [...number, ...toGroupsHigh(crc32([...number, ...data]), 5), ...data]
+                    : [...number, ...data]
                 // A late answer to the previous part has another number of the next one, it is skipped
                 const accept = (answer) => answer[1] !== 0 || fromGroupsHigh(answer.slice(2, 4)) === part + 1
-                this.check(await this.request(DATA, body, {accept}))
+                this.check(await this.request(checked ? DATA_CHECKED : DATA, body, {accept}))
                 onProgress(Math.min(1, (at + device.chunk) / image.length))
             }
             if (this.cancelled) throw new Error("Cancelled")
