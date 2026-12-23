@@ -2,14 +2,17 @@
 // Update of the firmware over MIDI. If the firmware of the device can't do it (or hangs), there are two other ways,
 // both with the boot loader in ROM: over WebUSB in Chrome and Edge, and copying of the file to the RPI-RP2 disk
 import { LoadFirmware } from "@/assets/js/LoadFirmware";
-import { MidiUpdate } from "@/assets/js/MidiUpdate";
+import { MidiUpdate, PROTOCOL_CHECKED } from "@/assets/js/MidiUpdate";
 import { bootDevice } from "@/assets/js/SysExCommand";
 import { appImage, parseUf2 } from "@/assets/js/Uf2";
 import { checkImage, chooseUsbDevice, usbUpdateSupported, UsbUpdate } from "@/assets/js/UsbUpdate";
 
 const USB_RESTART_TIMEOUT_MS = 20000;
-// Speed of MIDI DIN with 7-bit packing and headers, in bytes of the firmware per second for each device on the way
+// Bytes of the firmware per second: writing in the device, and passing between two neighbours of the MIDI DIN chain
+// (at 31250 baud, or at 1 Mbaud if both can do it)
+const WRITE_BYTES_PER_S = 25000;
 const CHAIN_BYTES_PER_S = 2500;
+const FAST_CHAIN_BYTES_PER_S = 60000;
 
 export default {
   inheritAttrs: false,
@@ -66,6 +69,8 @@ export default {
       current: null,
       // Devices of the way to the selected ones that can't pass the update on
       tooOld: [],
+      // Versions of the update protocol by position
+      protocols: [],
     }
   },
   computed: {
@@ -81,9 +86,17 @@ export default {
     remaining() {
       return this.positions.filter((position) => !this.updated.includes(position));
     },
-    minutes() {
-      const steps = this.remaining.reduce((sum, position) => sum + position, 0);
-      return Math.max(1, Math.ceil((this.app?.length ?? 0) / CHAIN_BYTES_PER_S * steps / 60));
+    duration() {
+      const isFast = (position) => this.protocols[position] >= PROTOCOL_CHECKED;
+      let perByte = 0;
+      for (const position of this.remaining) {
+        perByte += 1 / WRITE_BYTES_PER_S;
+        for (let i = 0; i < position; i++) {
+          perByte += 1 / (isFast(i) && isFast(i + 1) ? FAST_CHAIN_BYTES_PER_S : CHAIN_BYTES_PER_S);
+        }
+      }
+      const minutes = Math.ceil((this.app?.length ?? 0) * perByte / 60);
+      return minutes <= 1 ? "less than a minute" : `about ${minutes} min`;
     },
     sizeText() {
       const bytes = this.app ? this.app.length : this.file.image.length;
@@ -116,13 +129,16 @@ export default {
       const midi = await navigator.requestMIDIAccess({sysex: true});
       // One device with older firmware stops the update for all the devices behind it
       const tooOld = [];
+      const protocols = [];
       for (let position = 0; position <= this.positions[0]; position++) {
         const update = new MidiUpdate(midi, device, position);
         const answer = await this.exchange(() => update.hello()).catch(() => null);
         if (token !== this.openToken || this.step !== "checking") return
         if (!answer) tooOld.push(position);
+        protocols.push(answer?.protocol ?? 0);
       }
       this.tooOld = tooOld;
+      this.protocols = protocols;
       if (!tooOld.length) this.step = "ready";
       else this.step = this.onlyMaster ? "disk" : "chain-old";
     },
@@ -318,7 +334,7 @@ export default {
             </p>
             <template v-else>
               <p v-if="!onlyMaster" class="small text-secondary mt-2 mb-0">
-                <template v-if="app">It takes about {{ minutes }} min. </template>Don't touch the cables until the end.
+                <template v-if="app">It takes {{ duration }}. </template>Don't touch the cables until the end.
                 If a device loses power, it stays with the old firmware or finishes the installation when it is on again.
               </p>
               <p class="small text-secondary mt-2 mb-0">Other devices are selected with the blocks on the page.</p>
